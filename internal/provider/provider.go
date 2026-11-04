@@ -8,16 +8,17 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	musicv1 "github.com/gg582/gozik/api/music/v1"
 	"github.com/gg582/gozik-spotify/internal/auth"
 	"github.com/gg582/gozik-spotify/internal/browserid"
 	"github.com/gg582/gozik-spotify/internal/config"
 	"github.com/gg582/gozik-spotify/internal/spotify"
 	"github.com/gg582/gozik-spotify/internal/stream"
+	musicv1 "github.com/gg582/gozik/api/music/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -39,10 +40,10 @@ type MusicProviderServicer struct {
 	clientID string
 	resolver stream.Resolver
 
-	mu       sync.RWMutex
-	client   *spotify.Client
-	tokens   *config.TokenStore
-	pending  *auth.Flow
+	mu      sync.RWMutex
+	client  *spotify.Client
+	tokens  *config.TokenStore
+	pending *auth.Flow
 }
 
 // New creates a servicer, loading persisted tokens if available.
@@ -121,8 +122,8 @@ func (s *MusicProviderServicer) authStatus() musicv1.AuthStatus {
 // GetProviderMetadata returns static provider metadata and current auth status.
 func (s *MusicProviderServicer) GetProviderMetadata(ctx context.Context, _ *musicv1.GetProviderMetadataRequest) (*musicv1.GetProviderMetadataResponse, error) {
 	return &musicv1.GetProviderMetadataResponse{
-		ProviderId:   providerID,
-		DisplayName:  displayName,
+		ProviderId:  providerID,
+		DisplayName: displayName,
 		Capabilities: []musicv1.ProviderCapability{
 			musicv1.ProviderCapability_PROVIDER_CAPABILITY_SEARCH,
 			musicv1.ProviderCapability_PROVIDER_CAPABILITY_STREAM_TRACK,
@@ -325,9 +326,10 @@ func (s *MusicProviderServicer) Search(ctx context.Context, req *musicv1.SearchR
 		return nil, status.Errorf(codes.InvalidArgument, "query must not be empty")
 	}
 
-	limit := int(req.Limit)
-	if limit <= 0 {
-		limit = defaultLimit
+	limit := pageLimit(int(req.Limit), defaultLimit)
+	offset, err := parsePageToken(req.PageToken)
+	if err != nil {
+		return nil, err
 	}
 
 	types := s.searchTypes(req.Types)
@@ -340,12 +342,12 @@ func (s *MusicProviderServicer) Search(ctx context.Context, req *musicv1.SearchR
 		return nil, err
 	}
 
-	result, err := client.Search(ctx, query, types, limit, 0)
+	result, err := client.Search(ctx, query, types, limit, offset)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "spotify search failed: %v", err)
+		return nil, spotifyRPCError("spotify search failed", err)
 	}
 
-	resp := &musicv1.SearchResponse{NextPageToken: ""}
+	resp := &musicv1.SearchResponse{}
 	for _, t := range result.Tracks.Items {
 		resp.Tracks = append(resp.Tracks, toProtoTrack(t))
 	}
@@ -357,6 +359,12 @@ func (s *MusicProviderServicer) Search(ctx context.Context, req *musicv1.SearchR
 	}
 	for _, p := range result.Playlists.Items {
 		resp.Playlists = append(resp.Playlists, toProtoPlaylist(p))
+	}
+	for _, next := range []string{result.Tracks.Next, result.Albums.Next, result.Artists.Next, result.Playlists.Next} {
+		if next != "" {
+			resp.NextPageToken = strconv.Itoa(offset + limit)
+			break
+		}
 	}
 
 	log.Printf("Search('%s') → tracks=%d albums=%d artists=%d playlists=%d",
@@ -381,7 +389,7 @@ func (s *MusicProviderServicer) GetTrackDetails(ctx context.Context, req *musicv
 	}
 	track, err := client.GetTrack(ctx, id)
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "track not found: %v", err)
+		return nil, spotifyRPCError("track not found", err)
 	}
 	return &musicv1.GetTrackDetailsResponse{Track: toProtoTrack(track)}, nil
 }
@@ -505,44 +513,54 @@ func (s *MusicProviderServicer) StreamAudio(req *musicv1.StreamAudioRequest, srv
 
 // GetUserLibrary returns the authenticated user's liked tracks.
 func (s *MusicProviderServicer) GetUserLibrary(ctx context.Context, req *musicv1.GetUserLibraryRequest) (*musicv1.GetUserLibraryResponse, error) {
+	offset, err := parsePageToken(req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	client, err := s.requireAuth(ctx)
 	if err != nil {
 		return nil, err
 	}
-	limit := int(req.Limit)
-	if limit <= 0 {
-		limit = 50
-	}
-	tracks, err := client.GetUserLibrary(ctx, limit)
+	limit := pageLimit(int(req.Limit), 50)
+	page, err := client.GetUserLibrary(ctx, limit, offset)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to fetch library: %v", err)
+		return nil, spotifyRPCError("failed to fetch library", err)
 	}
-	out := make([]*musicv1.Track, 0, len(tracks))
-	for _, t := range tracks {
+	out := make([]*musicv1.Track, 0, len(page.Items))
+	for _, t := range page.Items {
 		out = append(out, toProtoTrack(t))
 	}
-	return &musicv1.GetUserLibraryResponse{Tracks: out, NextPageToken: ""}, nil
+	resp := &musicv1.GetUserLibraryResponse{Tracks: out}
+	if page.Next != "" {
+		resp.NextPageToken = strconv.Itoa(offset + limit)
+	}
+	return resp, nil
 }
 
 // GetUserPlaylists returns the authenticated user's playlists.
 func (s *MusicProviderServicer) GetUserPlaylists(ctx context.Context, req *musicv1.GetUserPlaylistsRequest) (*musicv1.GetUserPlaylistsResponse, error) {
+	offset, err := parsePageToken(req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	client, err := s.requireAuth(ctx)
 	if err != nil {
 		return nil, err
 	}
-	limit := int(req.Limit)
-	if limit <= 0 {
-		limit = 50
-	}
-	playlists, err := client.GetUserPlaylists(ctx, limit)
+	limit := pageLimit(int(req.Limit), 50)
+	page, err := client.GetUserPlaylists(ctx, limit, offset)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to fetch playlists: %v", err)
+		return nil, spotifyRPCError("failed to fetch playlists", err)
 	}
-	out := make([]*musicv1.Playlist, 0, len(playlists))
-	for _, p := range playlists {
+	out := make([]*musicv1.Playlist, 0, len(page.Items))
+	for _, p := range page.Items {
 		out = append(out, toProtoPlaylist(p))
 	}
-	return &musicv1.GetUserPlaylistsResponse{Playlists: out, NextPageToken: ""}, nil
+	resp := &musicv1.GetUserPlaylistsResponse{Playlists: out}
+	if page.Next != "" {
+		resp.NextPageToken = strconv.Itoa(offset + limit)
+	}
+	return resp, nil
 }
 
 // GetPlaylistDetails returns metadata and tracks for a Spotify playlist.
@@ -551,34 +569,87 @@ func (s *MusicProviderServicer) GetPlaylistDetails(ctx context.Context, req *mus
 	if id == "" {
 		return nil, status.Errorf(codes.InvalidArgument, "playlist_id must not be empty")
 	}
+	offset, err := parsePageToken(req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	client, err := s.apiClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	limit := int(req.Limit)
-	if limit <= 0 {
-		limit = 100
-	}
-
+	limit := pageLimit(int(req.Limit), 50)
 	playlist, err := client.GetPlaylist(ctx, id)
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "playlist not found: %v", err)
+		return nil, spotifyRPCError("playlist not found", err)
 	}
-	tracks, err := client.GetPlaylistTracks(ctx, id, limit)
+	page, err := client.GetPlaylistTracks(ctx, id, limit, offset)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to fetch playlist tracks: %v", err)
+		return nil, spotifyRPCError("failed to fetch playlist tracks", err)
 	}
 
-	out := make([]*musicv1.Track, 0, len(tracks))
-	for _, t := range tracks {
+	out := make([]*musicv1.Track, 0, len(page.Items))
+	for _, t := range page.Items {
 		out = append(out, toProtoTrack(t))
 	}
-	return &musicv1.GetPlaylistDetailsResponse{
-		Playlist:      toProtoPlaylist(playlist),
-		Tracks:        out,
-		NextPageToken: "",
-	}, nil
+	resp := &musicv1.GetPlaylistDetailsResponse{
+		Playlist: toProtoPlaylist(playlist),
+		Tracks:   out,
+	}
+	if page.Next != "" {
+		resp.NextPageToken = strconv.Itoa(offset + limit)
+	}
+	return resp, nil
+}
+
+func pageLimit(limit, fallback int) int {
+	if limit <= 0 {
+		return fallback
+	}
+	if limit > 50 {
+		return 50
+	}
+	return limit
+}
+
+func parsePageToken(token string) (int, error) {
+	if token == "" {
+		return 0, nil
+	}
+	offset, err := strconv.Atoi(token)
+	if err != nil || offset < 0 {
+		return 0, status.Errorf(codes.InvalidArgument, "invalid page_token")
+	}
+	return offset, nil
+}
+
+func spotifyRPCError(action string, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return status.Error(codes.Canceled, action)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return status.Error(codes.DeadlineExceeded, action)
+	}
+	var apiErr *spotify.APIError
+	if errors.As(err, &apiErr) {
+		code := codes.Internal
+		switch {
+		case apiErr.StatusCode == http.StatusBadRequest:
+			code = codes.InvalidArgument
+		case apiErr.StatusCode == http.StatusUnauthorized:
+			code = codes.Unauthenticated
+		case apiErr.StatusCode == http.StatusForbidden:
+			code = codes.PermissionDenied
+		case apiErr.StatusCode == http.StatusNotFound:
+			code = codes.NotFound
+		case apiErr.StatusCode == http.StatusTooManyRequests:
+			code = codes.ResourceExhausted
+		case apiErr.StatusCode >= 500:
+			code = codes.Unavailable
+		}
+		return status.Errorf(code, "%s: %v", action, err)
+	}
+	return status.Errorf(codes.Internal, "%s: %v", action, err)
 }
 
 func (s *MusicProviderServicer) searchTypes(types []musicv1.MediaType) []string {

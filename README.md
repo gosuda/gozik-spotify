@@ -4,7 +4,7 @@ Spotify backend source agent for [Gozik](https://github.com/gg582/gozik). It exp
 
 ## Architecture
 
-- **Language**: Go 1.25.6+
+- **Language**: Go 1.26.4+
 - **Protocol**: gRPC (`gozik/api/music/v1/music_provider.proto`)
 - **Metadata**: Spotify Web API
 - **Audio extraction modes** (selected at runtime via `GOZIK_SPOTIFY_MODE`):

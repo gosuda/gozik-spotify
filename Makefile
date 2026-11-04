@@ -34,6 +34,7 @@ INSTALL_WRAPPER := $(BINDIR)/$(BINARY_NAME)
 
 GOFLAGS ?=
 LDFLAGS ?=
+GO_SOURCES := $(shell find cmd internal -type f -name '*.go') go.mod go.sum
 GOOS ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
 CURL    ?= curl
@@ -50,7 +51,7 @@ all: build
 # -----------------------------------------------------------------------------
 build: $(BUNDLE_BINARY) $(YTDLP_BINARY)
 
-$(BUNDLE_BINARY):
+$(BUNDLE_BINARY): $(GO_SOURCES)
 	@echo "==> Building $(BINARY_NAME) ..."
 	go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUNDLE_BINARY) ./cmd/gozik-spotify
 	@echo "==> Built $(BUNDLE_BINARY)"

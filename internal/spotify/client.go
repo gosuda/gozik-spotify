@@ -15,17 +15,34 @@ import (
 
 const baseURL = "https://api.spotify.com/v1"
 
+// APIError describes a non-successful Spotify Web API response.
+type APIError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("spotify status %d: %s", e.StatusCode, e.Body)
+}
+
 // Client is a thin HTTP client for the Spotify Web API.
 type Client struct {
-	http       *http.Client
+	http        *http.Client
 	accessToken string
+	baseURL     string
 }
 
 // NewClient creates a client from an access token.
 func NewClient(token string) *Client {
+	return NewClientWithBaseURL(token, baseURL)
+}
+
+// NewClientWithBaseURL creates a client with a custom Spotify API base URL.
+func NewClientWithBaseURL(token, apiBaseURL string) *Client {
 	return &Client{
 		http:        &http.Client{Timeout: 30 * time.Second},
 		accessToken: token,
+		baseURL:     strings.TrimRight(apiBaseURL, "/"),
 	}
 }
 
@@ -35,7 +52,7 @@ func (c *Client) SetToken(token string) {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, params url.Values, body io.Reader, out any) error {
-	u := baseURL + path
+	u := c.baseURL + path
 	if len(params) > 0 {
 		u += "?" + params.Encode()
 	}
@@ -100,7 +117,7 @@ func (c *Client) request(ctx context.Context, method, path string, params url.Va
 		return fmt.Errorf("read spotify response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("spotify status %d: %s", resp.StatusCode, string(respBody))
+		return &APIError{StatusCode: resp.StatusCode, Body: string(respBody)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(respBody, out); err != nil {
@@ -116,8 +133,8 @@ func (c *Client) Search(ctx context.Context, query string, types []string, limit
 	if limit <= 0 {
 		limit = 10
 	}
-	if limit > 10 {
-		limit = 10
+	if limit > 50 {
+		limit = 50
 	}
 	params := url.Values{}
 	params.Set("q", query)
@@ -148,78 +165,52 @@ func (c *Client) GetPlaylist(ctx context.Context, id string) (Playlist, error) {
 	return p, nil
 }
 
-// GetPlaylistTracks fetches tracks inside a playlist, following pagination up to limit.
-func (c *Client) GetPlaylistTracks(ctx context.Context, id string, limit int) ([]Track, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 500 {
-		limit = 500
-	}
-	var tracks []Track
-	offset := 0
-	for len(tracks) < limit {
-		if offset > 0 {
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		params := url.Values{}
-		params.Set("limit", strconv.Itoa(min(50, limit-len(tracks))))
-		params.Set("offset", strconv.Itoa(offset))
-		var page Paging[struct {
-			Track Track `json:"track"`
-		}]
-		if err := c.request(ctx, http.MethodGet, "/playlists/"+id+"/tracks", params, nil, &page); err != nil {
-			return nil, err
-		}
-		for _, item := range page.Items {
-			if item.Track.ID != "" {
-				tracks = append(tracks, item.Track)
-			}
-		}
-		if page.Next == "" || len(page.Items) == 0 {
-			break
-		}
-		offset += len(page.Items)
-	}
-	return tracks, nil
-}
-
-// GetUserPlaylists returns the current user's playlists.
-func (c *Client) GetUserPlaylists(ctx context.Context, limit int) ([]Playlist, error) {
+// GetPlaylistTracks fetches one page of tracks inside a playlist.
+func (c *Client) GetPlaylistTracks(ctx context.Context, id string, limit, offset int) (Paging[Track], error) {
+	var out Paging[Track]
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 50 {
+		limit = 50
 	}
-	var out []Playlist
-	offset := 0
-	for len(out) < limit {
-		if offset > 0 {
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		params := url.Values{}
-		params.Set("limit", strconv.Itoa(min(50, limit-len(out))))
-		params.Set("offset", strconv.Itoa(offset))
-		var page Paging[Playlist]
-		if err := c.request(ctx, http.MethodGet, "/me/playlists", params, nil, &page); err != nil {
-			return nil, err
-		}
-		out = append(out, page.Items...)
-		if page.Next == "" || len(page.Items) == 0 {
-			break
-		}
-		offset += len(page.Items)
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("offset", strconv.Itoa(offset))
+	var page Paging[struct {
+		Track Track `json:"track"`
+	}]
+	if err := c.request(ctx, http.MethodGet, "/playlists/"+id+"/tracks", params, nil, &page); err != nil {
+		return out, err
 	}
+	for _, item := range page.Items {
+		if item.Track.ID != "" {
+			out.Items = append(out.Items, item.Track)
+		}
+	}
+	out.Next = page.Next
+	out.Offset = page.Offset
+	out.Total = page.Total
+	out.Limit = page.Limit
 	return out, nil
+}
+
+// GetUserPlaylists returns one page of the current user's playlists.
+func (c *Client) GetUserPlaylists(ctx context.Context, limit, offset int) (Paging[Playlist], error) {
+	var page Paging[Playlist]
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("offset", strconv.Itoa(offset))
+	if err := c.request(ctx, http.MethodGet, "/me/playlists", params, nil, &page); err != nil {
+		return page, err
+	}
+	return page, nil
 }
 
 // GetCurrentUser fetches the current user's profile.
@@ -231,49 +222,32 @@ func (c *Client) GetCurrentUser(ctx context.Context) (User, error) {
 	return user, nil
 }
 
-// GetUserLibrary returns the current user's liked tracks.
-func (c *Client) GetUserLibrary(ctx context.Context, limit int) ([]Track, error) {
+// GetUserLibrary returns one page of the current user's liked tracks.
+func (c *Client) GetUserLibrary(ctx context.Context, limit, offset int) (Paging[Track], error) {
+	var out Paging[Track]
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 300 {
-		limit = 300
+	if limit > 50 {
+		limit = 50
 	}
-	var out []Track
-	offset := 0
-	for len(out) < limit {
-		if offset > 0 {
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		params := url.Values{}
-		params.Set("limit", strconv.Itoa(min(50, limit-len(out))))
-		params.Set("offset", strconv.Itoa(offset))
-		var page Paging[struct {
-			Track Track `json:"track"`
-		}]
-		if err := c.request(ctx, http.MethodGet, "/me/tracks", params, nil, &page); err != nil {
-			return nil, err
-		}
-		for _, item := range page.Items {
-			if item.Track.ID != "" {
-				out = append(out, item.Track)
-			}
-		}
-		if page.Next == "" || len(page.Items) == 0 {
-			break
-		}
-		offset += len(page.Items)
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("offset", strconv.Itoa(offset))
+	var page Paging[struct {
+		Track Track `json:"track"`
+	}]
+	if err := c.request(ctx, http.MethodGet, "/me/tracks", params, nil, &page); err != nil {
+		return out, err
 	}
+	for _, item := range page.Items {
+		if item.Track.ID != "" {
+			out.Items = append(out.Items, item.Track)
+		}
+	}
+	out.Next = page.Next
+	out.Offset = page.Offset
+	out.Total = page.Total
+	out.Limit = page.Limit
 	return out, nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
